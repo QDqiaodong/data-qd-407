@@ -26,6 +26,15 @@ directory (never in an object slot): every stored Deflate body gets a length
 and SHA-256 record, and one global XOR parity blob lets a single object whose
 body suffered an equal-length replacement of at most 4096 contiguous bytes be
 recovered byte-for-byte through ``Editor.repair_object()``.
+
+A reclaimed library can also subscribe one root with ``enable_feed(name)``.
+Each successful ``batch()`` whose subscribed root digest moves from its
+batch-entry value appends one contiguous, materialized closure delivery;
+``peek_feed()``/``ack_feed()`` implement an at-most-two unacked ordered
+queue whose acknowledgements live in the companion ``<path>.feed`` database,
+so a consumer can confirm the committed head while the publisher is paused
+inside its write transaction.  Delivery rows live in the main database and
+commit atomically with the batch.
 """
 
 from contextlib import closing, contextmanager
@@ -45,6 +54,12 @@ LIMIT = 4096
 MAX_OPEN_VIEWS = 4
 SWEEP_STEP_MIN = 1
 SWEEP_STEP_MAX = 32
+
+# A feed keeps at most this many unacknowledged deliveries per subscription;
+# the publisher must wait for the deployment side to confirm the head before
+# another delivery can be committed.
+FEED_MAX_UNACKED = 2
+FEED_DB_SUFFIX = '.feed'
 
 MAX_PAYLOAD = 65536
 COMPRESS_LEVEL = 6
@@ -106,6 +121,29 @@ VIEW_SCHEMA = '''
         PRIMARY KEY(view_id, digest)
     );
     CREATE TABLE IF NOT EXISTS view_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+'''
+
+# Ordered build feed.  The delivery records and their materialized closure
+# bytes live in the *main* database tables below, so a delivery is committed
+# by the very same single SQLite transaction as the graph repoint/reclamation
+# (atomic even if the process dies mid-commit).  Acknowledgements live in the
+# companion ``<path>.feed`` database: a deployment process can confirm the
+# committed queue head while the publisher holds the main write lock and is
+# paused inside a batch, because ack writes never touch the main database.
+# The materialized closure rows keep delivered bytes readable even after the
+# main graph reclaims every slot the closure occupied in ``cobjects``.
+FEED_MAIN_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS feed_deliveries('
+    'seq INTEGER PRIMARY KEY, root_digest TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS feed_objects('
+    'seq INTEGER NOT NULL REFERENCES feed_deliveries(seq) ON DELETE CASCADE, '
+    'digest TEXT NOT NULL, payload BLOB NOT NULL, '
+    'PRIMARY KEY(seq, digest))',
+)
+
+FEED_ACK_SCHEMA = '''
+    CREATE TABLE IF NOT EXISTS feed_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS feed_acks(seq INTEGER PRIMARY KEY);
 '''
 
 REJECT_MESSAGE = 'compact store: write rejected'
@@ -242,6 +280,10 @@ class GraphStore:
         # only repoints a root; a view capture must still commit independently
         # while that writer keeps the main database write lock.
         self.views_path = str(path) + '.views'
+        # The ordered delivery feed has its own companion database for the
+        # same lock-isolation reason: consumer peeks/acks must not wait on the
+        # publisher's open main-graph write transaction.
+        self.feed_path = str(path) + FEED_DB_SUFFIX
         with closing(self.connect()) as db:
             if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
                 raise RuntimeError('requires SQLite WAL mode')
@@ -279,6 +321,15 @@ class GraphStore:
 
     def connect_views(self):
         db = sqlite3.connect(self.views_path, timeout=60, isolation_level=None)
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('PRAGMA busy_timeout=60000')
+        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            raise RuntimeError('requires SQLite WAL mode')
+        return db
+
+    def connect_feed(self):
+        db = sqlite3.connect(self.feed_path, timeout=60, isolation_level=None)
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA busy_timeout=60000')
@@ -421,6 +472,235 @@ class GraphStore:
                 vdb.execute('ROLLBACK')
                 raise
 
+    # -- ordered build feed ------------------------------------------------
+
+    def enable_feed(self, name):
+        """Subscribe this library to ordered deliveries of build root ``name``.
+
+        The library must have completed ``reclaim_compaction()``.  Subscriptions
+        take effect from the next successful batch: builds already committed at
+        enable time are intentionally not backfilled.  A library has exactly one
+        subscription; calling again with the same ``name`` is a side-effect-free
+        no-op, while subscribing to a different root or enabling in any other
+        layout state raises ``RuntimeError``.  Subscription config and
+        acknowledgements are durable in the companion ``<path>.feed`` database;
+        delivery records live in the main library and commit atomically with
+        each producing batch, so configuration and progress survive reopening.
+        The root name follows the same validation rule as ``Editor.publish``.
+        """
+        if not isinstance(name, str) or not 1 <= len(name) <= 64:
+            raise ValueError('invalid build root name')
+        with _locked_transition():
+            with closing(self.connect()) as db:
+                state = self._read_state(db)
+                if state != 'reclaimed':
+                    raise RuntimeError(
+                        'feed can only be enabled after reclaim_compaction()')
+            # Delivery tables live in the main library so each delivery joins
+            # the batch transaction that produces the root change.
+            with closing(self.connect()) as mdb:
+                mdb.execute('BEGIN IMMEDIATE')
+                try:
+                    for statement in FEED_MAIN_SCHEMA:
+                        mdb.execute(statement)
+                    mdb.execute('COMMIT')
+                except BaseException:
+                    mdb.execute('ROLLBACK')
+                    raise
+            # Subscription config and consumer acknowledgements live in the
+            # companion store, which the publisher never writes during batch
+            # commit.
+            with closing(self.connect_feed()) as fdb:
+                fdb.executescript(FEED_ACK_SCHEMA)
+                fdb.execute('BEGIN IMMEDIATE')
+                try:
+                    existing = fdb.execute(
+                        "SELECT value FROM feed_meta WHERE key='name'").fetchone()
+                    if existing is not None:
+                        if existing[0] != name:
+                            raise RuntimeError(
+                                'feed is already subscribed to root %r; '
+                                'cannot change the subscription to %r'
+                                % (existing[0], name))
+                        # Same subscription: no side effect on sequence,
+                        # deliveries or acknowledgement progress.
+                        fdb.execute(
+                            "INSERT OR IGNORE INTO feed_meta(key, value) "
+                            "VALUES('enabled', '1')")
+                    else:
+                        fdb.execute(
+                            "INSERT INTO feed_meta(key, value) "
+                            "VALUES('enabled', '1')")
+                        fdb.execute(
+                            "INSERT INTO feed_meta(key, value) "
+                            "VALUES('name', ?)", (name,))
+                    fdb.execute('COMMIT')
+                except BaseException:
+                    fdb.execute('ROLLBACK')
+                    raise
+
+    @staticmethod
+    def _feed_subscribed_name(fdb):
+        row = fdb.execute(
+            "SELECT value FROM feed_meta WHERE key='name'").fetchone()
+        return row[0] if row is not None else None
+
+    def _feed_batch_start(self, db, state):
+        """Read the subscribed root digest as of the opening batch transaction.
+
+        The feed configuration is read through a short-lived connection to the
+        companion store, so this never waits on or participates in the main
+        write lock.  Returns ``(name, digest)`` where ``digest`` is ``None``
+        when the root does not exist yet, or ``(None, None)`` when no feed is
+        enabled for this library.
+        """
+        if not Path(self.feed_path).exists():
+            return None, None
+        with closing(self.connect_feed()) as fdb:
+            name = self._feed_subscribed_name(fdb)
+        if name is None:
+            return None, None
+        tables, _compressed = _tables(state)
+        root = db.execute(
+            'SELECT digest FROM %s WHERE name=?' % tables['roots'],
+            (name,)).fetchone()
+        return name, (root[0] if root is not None else None)
+
+    def _feed_deliver(self, db, name, start_digest):
+        """Append the at-most-one delivery owed by a batch about to commit.
+
+        The delivery rows are written into the batch's own main-database
+        transaction, so they commit atomically with the root repoint and the
+        batch's reclamations.  The unacked cap is derived from the companion
+        acknowledgement store: acknowledgements committed by other processes
+        before the batch body ended are already visible.  A full queue raises
+        :class:`OverflowError` before any delivery row is written; the caller's
+        rollback then undoes every batch change.
+        """
+        tables, _compressed = _tables(self._read_state(db))
+        end_row = db.execute(
+            'SELECT digest FROM %s WHERE name=?' % tables['roots'],
+            (name,)).fetchone()
+        end_digest = end_row[0] if end_row is not None else None
+        # No delivery when the root is absent at commit, when its digest is
+        # unchanged from batch entry (a no-op repoint, delete-and-recreate or
+        # a ping-pong back to the original digest), or when only other roots
+        # were touched.
+        if end_digest is None or end_digest == start_digest:
+            return
+
+        # Acknowledgements are a strict prefix 1..last_acked because
+        # ack_feed only ever confirms the current queue head.
+        with closing(self.connect_feed()) as adb:
+            last_acked = adb.execute(
+                'SELECT COALESCE(MAX(seq), 0) FROM feed_acks').fetchone()[0]
+        unacked = db.execute(
+            'SELECT COUNT(*) FROM feed_deliveries WHERE seq > ?',
+            (last_acked,)).fetchone()[0]
+        if unacked >= FEED_MAX_UNACKED:
+            raise OverflowError(
+                'feed for root %r already has %d unacknowledged deliveries '
+                '(limit %d); acknowledge the queue head before committing '
+                'this build' % (name, unacked, FEED_MAX_UNACKED))
+
+        seq = db.execute(
+            'SELECT COALESCE(MAX(seq), 0) + 1 FROM feed_deliveries'
+        ).fetchone()[0]
+        # Capture the final root's complete closure inside this transaction;
+        # the copied (decoded) bytes outlive main-graph reclamation.
+        root_digest, objects = self._read_closure(db, name)
+        db.execute(
+            'INSERT INTO feed_deliveries(seq, root_digest) VALUES(?, ?)',
+            (seq, root_digest))
+        db.executemany(
+            'INSERT INTO feed_objects(seq, digest, payload) '
+            'VALUES(?, ?, ?)',
+            ((seq, digest, payload) for digest, payload in objects.items()))
+
+    def _feed_last_acked(self, fdb):
+        return fdb.execute(
+            'SELECT COALESCE(MAX(seq), 0) FROM feed_acks').fetchone()[0]
+
+    def peek_feed(self):
+        """Return the earliest unacknowledged delivery without consuming it.
+
+        Returns ``(seq, root_digest, objects)`` where ``seq`` is the
+        one-based continuous delivery number and ``objects`` is the same
+        ``{digest: payload}`` mapping produced by :meth:`walk`.  Returns
+        ``None`` when the queue has no unacknowledged delivery.  Raises
+        ``RuntimeError`` when feed is not enabled.
+        """
+        if not Path(self.feed_path).exists():
+            raise RuntimeError('feed is not enabled for this library')
+        with closing(self.connect_feed()) as adb:
+            if self._feed_subscribed_name(adb) is None:
+                raise RuntimeError('feed is not enabled for this library')
+            last_acked = self._feed_last_acked(adb)
+        # Delivery records are in the main library; a WAL read never waits on
+        # a publisher that holds the main write transaction.
+        with closing(self.connect()) as mdb:
+            mdb.execute('BEGIN')
+            try:
+                head = mdb.execute(
+                    'SELECT seq, root_digest FROM feed_deliveries '
+                    'WHERE seq > ? ORDER BY seq LIMIT 1',
+                    (last_acked,)).fetchone()
+                if head is None:
+                    return None
+                seq, root_digest = head
+                objects = dict(mdb.execute(
+                    'SELECT digest, payload FROM feed_objects '
+                    'WHERE seq=? ORDER BY digest', (seq,)))
+                return seq, root_digest, objects
+            finally:
+                mdb.execute('ROLLBACK')
+
+    def ack_feed(self, seq):
+        """Acknowledge the earliest unacknowledged delivery.
+
+        Confirming the current queue head returns ``True``.  Replaying a seq
+        number that was already confirmed returns ``False``.  Any other
+        number (a later unacknowledged entry, a never-delivered or invalid
+        number) raises ``ValueError``.  Acknowledgements are committed in the
+        companion store independently of the publisher's batch and survive its
+        rollback or process exit.  Raises ``RuntimeError`` when feed is not
+        enabled.
+        """
+        if not Path(self.feed_path).exists():
+            raise RuntimeError('feed is not enabled for this library')
+        with closing(self.connect_feed()) as fdb:
+            if self._feed_subscribed_name(fdb) is None:
+                raise RuntimeError('feed is not enabled for this library')
+            if isinstance(seq, bool) or not isinstance(seq, int):
+                raise ValueError('invalid feed sequence number: %r' % (seq,))
+            fdb.execute('BEGIN IMMEDIATE')
+            try:
+                last_acked = self._feed_last_acked(fdb)
+                # The head is the first delivery beyond the acknowledged
+                # prefix; read it from the main library (WAL snapshot).
+                with closing(self.connect()) as mdb:
+                    mdb.execute('BEGIN')
+                    try:
+                        head_seq = mdb.execute(
+                            'SELECT MIN(seq) FROM feed_deliveries '
+                            'WHERE seq > ?', (last_acked,)).fetchone()[0]
+                    finally:
+                        mdb.execute('ROLLBACK')
+                if head_seq is not None and seq == head_seq:
+                    fdb.execute('INSERT INTO feed_acks(seq) VALUES(?)', (seq,))
+                    fdb.execute('COMMIT')
+                    return True
+                if 1 <= seq <= last_acked:
+                    # A replay of a number this deployment already confirmed.
+                    fdb.execute('COMMIT')
+                    return False
+                raise ValueError(
+                    'feed seq %r is not the earliest unacknowledged delivery'
+                    % (seq,))
+            except BaseException:
+                fdb.execute('ROLLBACK')
+                raise
+
     # -- writes ------------------------------------------------------------
 
     @contextmanager
@@ -444,8 +724,16 @@ class GraphStore:
             compact = state in _COMPACT_STATES
             protected = self._read_protected(db)
             editor = Editor(db, compact, store=self if protected else None)
+            # Capture the subscribed root's digest as of batch entry so the
+            # commit-time decision can tell a real repoint from a no-op
+            # (delete+recreate, ping-pong or another root's batch).
+            feed_name, feed_start_digest = self._feed_batch_start(db, state)
             try:
                 yield editor
+                if feed_name is not None:
+                    # Raises OverflowError when the two-slot queue is full;
+                    # the except branch below rolls back the whole batch.
+                    self._feed_deliver(db, feed_name, feed_start_digest)
                 db.execute('COMMIT')
             except BaseException as exc:
                 try:

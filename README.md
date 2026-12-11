@@ -99,10 +99,56 @@ on-disk size after `enable_protection()` and a clean close; once reduced to
 three retained objects of at most 64 KiB and reclaimed again, the whole
 library directory is at most 4 MiB.
 
+## Ordered build feed
+
+A library that has completed `reclaim_compaction()` can expose an ordered,
+acknowledged delivery stream for one root:
+
+- `GraphStore.enable_feed(name)` subscribes the library to root `name` using
+  the same name rules as `Editor.publish()` (a 1..64 character string; the
+  root may not exist yet).  Subscription starts with the next successful
+  batch: builds already committed at enable time are not backfilled.  The
+  same `name` enabled again is a side-effect-free no-op; enabling a different
+  root, or enabling on any layout other than `reclaimed`, raises
+  `RuntimeError` (an invalid name raises `ValueError`).  The subscription and
+  all acknowledgement progress are durable across reopen.
+- Every successful `batch()` produces at most one delivery: when the
+  subscribed root exists at batch end and its digest differs from the digest
+  captured at batch entry, the final root and its complete closure are stored
+  as the next sequence number.  Deleting the root, ending back at the entry
+  digest (delete-and-recreate or a ping-pong repoint), republishing the same
+  digest or changing only other roots produces no delivery.  Sequence numbers
+  start at 1 and stay contiguous.
+- `GraphStore.peek_feed()` returns the earliest unacknowledged
+  `(seq, root_digest, objects)` with `objects` in the same
+  `{digest: payload}` format as `walk()`, or `None` for an empty queue; the
+  read does not consume.  `GraphStore.ack_feed(seq)` confirms only that head
+  entry: the first confirmation returns `True`, replaying an already confirmed
+  number returns `False`, and any other number raises `ValueError`.  Both
+  entry points raise `RuntimeError` before the feed is enabled.
+- The queue holds at most two unacknowledged deliveries.  A batch that would
+  add a third while both are still unacked raises `OverflowError` as the batch
+  body exits and rolls back every change in that batch (repoint, adds and
+  sweeps included).  Acknowledgements are committed in the companion
+  `<path>.feed` store independently of the publisher's transaction, so another
+  process can peek and ack the committed head within seconds while the
+  publisher holds the main write lock and is paused inside its batch; an ack
+  committed before the body ends counts toward that batch's admission and is
+  not undone by the publisher's rollback or exit.
+- Delivery records and their materialized (decoded) closure bytes live in the
+  main database and commit in the same transaction as the graph change, so a
+  crash never leaks an uncommitted delivery or loses/duplicates a committed
+  one.  The copied bytes remain deliverable after `sweep_step()`/`sweep()`
+  reclaim the original `cobjects` slots (the original 4,096 budget is
+  unaffected by feed rows); reclaimed digests can neither be republished nor
+  referenced as new dependencies.  The feed uses no fixed-view slot and
+  `walk(name)` always reads the current root.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
 python3 -B acceptance_check.py            # end-to-end choreography from the task spec
 python3 -B acceptance_check.py --compact  # compact-storage choreography with the real legacy client
-python3 -B protection_check.py            # protection, damage, reject and repair choreography
+python3 -B protection_check.py          # protection, damage, reject and repair choreography
+python3 -B feed_check.py                 # ordered feed delivery, overflow, cross-process ack and crash replay
 ```
