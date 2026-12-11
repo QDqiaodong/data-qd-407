@@ -49,9 +49,60 @@ Both `finish_compaction()` without a successful prepare and
 `reclaim_compaction()` before a successful switch raise `RuntimeError`.
 `prepare_compaction()`, `finish_compaction()` and `reclaim_compaction()` are
 idempotent once their step is done; they never re-switch or alter the graph.
+
+## Integrity protection and local repair
+
+A library that has completed `reclaim_compaction()` can additionally enable
+integrity protection with `GraphStore.enable_protection()`.  Protection covers
+every object present at enable time and every object committed afterwards.
+The flag is durable across reopen, repeated calls are no-ops, and any other
+layout state raises `RuntimeError`.  If an existing object cannot already be
+authenticated, the call raises `ValueError` and leaves no half-enabled
+library behind.  Unprotected libraries keep their original read/write
+semantics exactly.
+
+Protection material lives in a dedicated `protection/` companion directory
+and never occupies an object slot: a per-object length and SHA-256 record plus
+one global XOR parity blob over every stored Deflate body (widened to the
+widest body).
+
+- On a protected library `walk(name)` returns the same digest-to-payload
+  closure as before, but every member is authenticated: an incomplete Deflate
+  stream, output above 64 KiB, trailing bytes after end-of-stream, or a body
+  that fails to reproduce the object's digest from its payload and direct
+  child digests makes the whole call raise `ValueError`.  Other, healthy
+  builds stay fully readable.
+- `Editor.publish()` verifies the entire closure before moving a root, so a
+  build containing such an object (even only as an indirect dependency) is
+  rejected as a whole with `ValueError` and the target root keeps its previous
+  value.
+- `Editor.repair_object(digest)`, available inside `batch()` on a protected
+  library, recovers the single damaged object when its stored Deflate body
+  suffered an equal-length replacement of one contiguous span of at most
+  4096 bytes and every other object, reference and the protection material are
+  intact.  It returns `True` after a repair and `False` when the object is
+  already healthy; an unknown digest raises `KeyError` and any unsafe recovery
+  raises `ValueError` without changing anything.  The repair commits or rolls
+  back with the outer `batch()`, and digest, links, roots and the object
+  budget are unchanged.  Calling it without protection raises `RuntimeError`.
+- Damage does not block ordinary collection: `sweep_step()` and `sweep()` keep
+  reclaiming unreachable objects under the same ordering and limits, and a
+  surviving damaged object stays repairable afterwards.
+- `GraphStore.fixture_body(digest, replacement=None)` is a test hook for
+  compact libraries: it returns the raw stored Deflate bytes, or with an
+  equal-length `bytes` argument replaces them in place (keys, links, roots and
+  protection material untouched) and returns the previous bytes.
+
+A dedicated library holding 256 incompressible 64 KiB objects plus at most
+four objects of 64 bytes or less grows to at most 125% of its pre-enable
+on-disk size after `enable_protection()` and a clean close; once reduced to
+three retained objects of at most 64 KiB and reclaimed again, the whole
+library directory is at most 4 MiB.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
 python3 -B acceptance_check.py            # end-to-end choreography from the task spec
 python3 -B acceptance_check.py --compact  # compact-storage choreography with the real legacy client
+python3 -B protection_check.py            # protection, damage, reject and repair choreography
 ```

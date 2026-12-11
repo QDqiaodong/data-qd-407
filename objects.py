@@ -19,18 +19,27 @@ the library until the switch commits:
 ``reclaim_compaction()``
     Drop the obsolete row tables, leave empty guard tables behind so legacy
     clients still fail cleanly, mark the layout final and vacuum the file.
+
+A reclaimed compact library can additionally be protected with
+``enable_protection()``.  Protection material lives in a dedicated companion
+directory (never in an object slot): every stored Deflate body gets a length
+and SHA-256 record, and one global XOR parity blob lets a single object whose
+body suffered an equal-length replacement of at most 4096 contiguous bytes be
+recovered byte-for-byte through ``Editor.repair_object()``.
 """
 
 from contextlib import closing, contextmanager
 import hashlib
 import heapq
 import re
+import shutil
 import sqlite3
 import struct
 import threading
 import time
 import uuid
 import zlib
+from pathlib import Path
 
 LIMIT = 4096
 MAX_OPEN_VIEWS = 4
@@ -39,6 +48,28 @@ SWEEP_STEP_MAX = 32
 
 MAX_PAYLOAD = 65536
 COMPRESS_LEVEL = 6
+
+# A repair is only guaranteed for an equal-length replacement of a single
+# contiguous span of at most this many bytes of one stored Deflate body.
+MAX_REPAIR_SPAN = 4096
+
+PROTECT_DIR_NAME = 'protection'
+PROTECT_DB_NAME = 'manifest.sqlite'
+PROTECT_FLAG_KEY = 'protected'
+
+PROTECT_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS pmeta(key TEXT PRIMARY KEY, value BLOB NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS pobjects('
+    'digest TEXT PRIMARY KEY, length INTEGER NOT NULL, hash32 BLOB NOT NULL)',
+    # XOR of every current Deflate body, little-endian integers padded to the
+    # widest body.  Losing one body lets us reconstruct it as parity XOR of
+    # all the others; equal-length corruption therefore needs no search.
+    'CREATE TABLE IF NOT EXISTS pparity(id INTEGER PRIMARY KEY CHECK(id=1), value BLOB)',
+    # Repairs applied inside an ambient batch are staged here before the main
+    # transaction commits; a crash between the two databases lets the next
+    # open reconcile the parity instead of leaving it silently wrong.
+    'CREATE TABLE IF NOT EXISTS ppending(digest TEXT PRIMARY KEY, body BLOB NOT NULL)',
+)
 
 BASE_TABLES = {'objects': 'objects', 'links': 'links', 'roots': 'roots'}
 COMPACT_TABLES = {'objects': 'cobjects', 'links': 'clinks', 'roots': 'croots'}
@@ -164,6 +195,45 @@ def _raise_write_rejected(exc):
     raise RuntimeError('compact store: the graph is read-only after compaction') from exc
 
 
+def _object_digest(payload, children):
+    """Recompute the content digest used by ``Editor.add``."""
+    return hashlib.sha256(
+        struct.pack('>I', len(payload)) + payload
+        + b''.join(bytes.fromhex(key) for key in children)).hexdigest()
+
+
+def _strict_decode(body):
+    """Decompress one stored Deflate body with every guard the spec names.
+
+    Raises ``ValueError`` for an incomplete stream, output above 64 KiB or
+    trailing bytes after the Deflate end-of-stream marker.  A corrupted body
+    that zlib itself rejects surfaces as ``ValueError`` too.
+    """
+    decoder = zlib.decompressobj()
+    try:
+        payload = decoder.decompress(body, MAX_PAYLOAD + 1)
+        if not decoder.eof:
+            payload += decoder.flush(MAX_PAYLOAD + 1 - len(payload))
+    except zlib.error as exc:
+        raise ValueError('stored Deflate body is corrupt: %s' % exc)
+    if not decoder.eof:
+        raise ValueError('stored Deflate body is incomplete')
+    if decoder.unused_data:
+        raise ValueError('stored Deflate body has %d extra trailing bytes'
+                         % len(decoder.unused_data))
+    if len(payload) > MAX_PAYLOAD:
+        raise ValueError('decoded object exceeds the 64 KiB payload limit')
+    return payload
+
+
+def _xor_blobs(blobs, width):
+    """XOR equally wide little-endian integers built from the given blobs."""
+    acc = 0
+    for blob in blobs:
+        acc ^= int.from_bytes(blob, 'little')
+    return acc.to_bytes(width, 'little')
+
+
 class GraphStore:
     def __init__(self, path):
         self.path = path
@@ -189,8 +259,14 @@ class GraphStore:
                 except BaseException:
                     db.execute('ROLLBACK')
                     raise
+            self.protected = self._read_protected(db)
         with closing(self.connect_views()) as vdb:
             vdb.executescript(VIEW_SCHEMA)
+        if self.protected:
+            # Finish any manifest update whose main-database commit landed but
+            # whose companion transaction did not, before any reader observes
+            # the library.
+            self._reconcile_protection()
 
     # -- connections -------------------------------------------------------
 
@@ -204,6 +280,14 @@ class GraphStore:
     def connect_views(self):
         db = sqlite3.connect(self.views_path, timeout=60, isolation_level=None)
         db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('PRAGMA busy_timeout=60000')
+        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            raise RuntimeError('requires SQLite WAL mode')
+        return db
+
+    def connect_protection(self):
+        db = sqlite3.connect(self.protection_path, timeout=60, isolation_level=None)
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA busy_timeout=60000')
         if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
@@ -226,6 +310,19 @@ class GraphStore:
         row = db.execute("SELECT value FROM cmeta WHERE key='state'").fetchone()
         return row[0] if row is not None else 'preparing'
 
+    @property
+    def protection_path(self):
+        return str(Path(self.path).parent / PROTECT_DIR_NAME / PROTECT_DB_NAME)
+
+    @staticmethod
+    def _read_protected(db):
+        if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cmeta'").fetchone() is None:
+            return False
+        row = db.execute('SELECT value FROM cmeta WHERE key=?',
+                         (PROTECT_FLAG_KEY,)).fetchone()
+        return row is not None and row[0] == '1'
+
     # -- reads -------------------------------------------------------------
 
     def _read_closure(self, db, name):
@@ -236,7 +333,28 @@ class GraphStore:
         if root is None:
             raise KeyError(name)
         rows = db.execute(_closure_sql(tables), (root[0],))
-        return root[0], {digest: _decode(payload, compressed) for digest, payload in rows}
+        bodies = {digest: payload for digest, payload in rows}
+        if self._read_protected(db):
+            # A single unverifiable member poisons the whole closure: callers
+            # never receive a mapping whose bytes disagree with its digests.
+            return root[0], self._verify_closure(db, tables, bodies)
+        return root[0], {digest: _decode(payload, compressed) for digest, payload in bodies.items()}
+
+    def _verify_closure(self, db, tables, bodies):
+        """Decode and authenticate every member of a protected closure."""
+        children = {}
+        for digest in bodies:
+            kids = tuple(row[0] for row in db.execute(
+                'SELECT child FROM %s WHERE parent=? ORDER BY child' % tables['links'],
+                (digest,)))
+            children[digest] = kids
+        mapping = {}
+        for digest, body in bodies.items():
+            payload = _strict_decode(body)
+            if _object_digest(payload, children[digest]) != digest:
+                raise ValueError('object %s failed digest verification' % digest)
+            mapping[digest] = payload
+        return mapping
 
     def walk(self, name):
         with closing(self.connect()) as db:
@@ -324,17 +442,24 @@ class GraphStore:
                     _raise_write_rejected(exc)
                 raise
             compact = state in _COMPACT_STATES
+            protected = self._read_protected(db)
+            editor = Editor(db, compact, store=self if protected else None)
             try:
-                yield Editor(db, compact)
+                yield editor
                 db.execute('COMMIT')
             except BaseException as exc:
                 try:
                     db.execute('ROLLBACK')
                 except sqlite3.Error:
                     pass
+                if protected:
+                    # Staged repairs must not survive an outer rollback.
+                    self._discard_pending(editor)
                 if _is_rejection(exc):
                     _raise_write_rejected(exc)
                 raise
+            if protected:
+                self._sync_protection(editor)
 
     # -- compaction --------------------------------------------------------
 
@@ -382,6 +507,305 @@ class GraphStore:
             if state == 'switched':
                 self._finalize_layout()
             self._vacuum()
+            if self.protected:
+                self._vacuum_protection()
+
+    def _vacuum_protection(self):
+        if not Path(self.protection_path).exists():
+            return
+        for _ in range(40):
+            try:
+                with closing(self.connect_protection()) as pdb:
+                    pdb.execute('VACUUM')
+                    busy, _, _ = pdb.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                    if not busy:
+                        return
+            except sqlite3.OperationalError as exc:
+                if 'locked' not in str(exc) and 'busy' not in str(exc):
+                    raise
+            time.sleep(0.05)
+
+    # -- protection --------------------------------------------------------
+
+    def enable_protection(self):
+        """Enable integrity protection on a fully reclaimed compact library.
+
+        Existing objects and every object committed afterwards are covered.
+        Protection state survives reopening; repeating the call is a no-op.
+        A library whose current objects cannot all be authenticated raises
+        ``ValueError`` and is left completely unprotected.  Any other layout
+        state raises ``RuntimeError``.
+        """
+        with _locked_transition():
+            with closing(self.connect()) as db:
+                state = self._read_state(db)
+                if self._read_protected(db):
+                    return
+                if state != 'reclaimed':
+                    raise RuntimeError(
+                        'protection can only be enabled after reclaim_compaction()')
+                # First prove every existing object has a verifiable identity;
+                # a failure here must not leave a half-enabled library behind.
+                self._check_all_objects(db, COMPACT_TABLES)
+
+            self._build_protection()
+            with closing(self.connect()) as db:
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    db.execute("INSERT OR REPLACE INTO cmeta(key, value) VALUES(?, '1')",
+                               (PROTECT_FLAG_KEY,))
+                    db.execute('COMMIT')
+                except BaseException:
+                    db.execute('ROLLBACK')
+                    raise
+            self.protected = True
+
+    def fixture_body(self, digest, replacement=None):
+        """Test-only access to the stored Deflate body of a compact object.
+
+        With no replacement, returns the raw stored bytes.  With an equal
+        length ``bytes`` argument the body is replaced in place (keys, links,
+        roots and protection material stay untouched) and the previous bytes
+        are returned.  Unknown digests raise ``KeyError``; non-compact
+        libraries raise ``RuntimeError``.
+        """
+        with closing(self.connect()) as db:
+            state = self._read_state(db)
+            if state not in _COMPACT_STATES:
+                raise RuntimeError('fixture_body requires a compact library')
+            row = db.execute('SELECT payload FROM cobjects WHERE digest=?',
+                             (digest,)).fetchone()
+            if row is None:
+                raise KeyError(digest)
+            original = row[0]
+            if replacement is None:
+                return original
+            if not isinstance(replacement, bytes) or len(replacement) != len(original):
+                raise ValueError('replacement must be bytes of the same length')
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                db.execute('UPDATE cobjects SET payload=? WHERE digest=?',
+                           (replacement, digest))
+                db.execute('COMMIT')
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
+            return original
+
+    def _check_all_objects(self, db, tables):
+        """Authenticate every stored object; raise ``ValueError`` on first bad."""
+        rows = db.execute(
+            'SELECT digest, payload FROM %s ORDER BY digest' % tables['objects']).fetchall()
+        link_rows = db.execute(
+            'SELECT parent, child FROM %s ORDER BY parent, child' % tables['links']).fetchall()
+        children = {}
+        for parent, child in link_rows:
+            children.setdefault(parent, []).append(child)
+        known = {digest for digest, _ in rows}
+        for digest, body in rows:
+            payload = _strict_decode(body)
+            kids = tuple(children.get(digest, ()))
+            if any(kid not in known for kid in kids):
+                raise ValueError('object %s references a missing child' % digest)
+            if _object_digest(payload, kids) != digest:
+                raise ValueError('object %s failed digest verification' % digest)
+
+    def _build_protection(self):
+        directory = Path(self.protection_path).parent
+        if directory.exists():
+            shutil.rmtree(directory)
+        directory.mkdir(parents=True, exist_ok=False)
+        with closing(self.connect()) as db:
+            rows = db.execute('SELECT digest, payload FROM cobjects').fetchall()
+        bodies = {digest: body for digest, body in rows}
+        width = max((len(body) for body in bodies.values()), default=0)
+        with closing(self.connect_protection()) as pdb:
+            for statement in PROTECT_SCHEMA:
+                pdb.execute(statement)
+            pdb.execute('BEGIN IMMEDIATE')
+            try:
+                pdb.execute('DELETE FROM pobjects')
+                pdb.execute('DELETE FROM pparity')
+                pdb.execute('DELETE FROM ppending')
+                pdb.executemany(
+                    'INSERT INTO pobjects(digest, length, hash32) VALUES(?, ?, ?)',
+                    ((digest, len(body), hashlib.sha256(body).digest())
+                     for digest, body in bodies.items()))
+                if width:
+                    parity = _xor_blobs(list(bodies.values()), width)
+                    pdb.execute('INSERT INTO pparity(id, value) VALUES(1, ?)', (parity,))
+                pdb.execute('COMMIT')
+            except BaseException:
+                pdb.execute('ROLLBACK')
+                raise
+            pdb.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+    def _connect_protection_ready(self):
+        pdb = self.connect_protection()
+        for statement in PROTECT_SCHEMA:
+            pdb.execute(statement)
+        return pdb
+
+    def _sync_protection(self, editor):
+        """Mirror one committed main-database batch into the protection store.
+
+        The parity invariant is maintained by folding, never by rebuilding:
+        every new body is XORed in and every reclaimed body's captured
+        pre-deletion bytes are XORed out, so the parity stays over the
+        *original* bodies and a single damaged member remains recoverable as
+        ``parity XOR (every other current body)``.
+        """
+        added = set(editor.protected_added)
+        removed = list(editor.protected_removed)
+        repairs = dict(editor.protected_repairs)
+        if not added and not removed and not repairs:
+            return
+        with closing(self.connect()) as db:
+            new_bodies = dict(db.execute(
+                'SELECT digest, payload FROM cobjects WHERE digest IN (%s)'
+                % ','.join('?' for _ in added), tuple(added))) if added else {}
+        with closing(self._connect_protection_ready()) as pdb:
+            pdb.execute('BEGIN IMMEDIATE')
+            try:
+                # Identity records: add new objects, drop reclaimed ones, and
+                # update repaired objects.  Records of untouched objects
+                # (including a damaged one) are preserved verbatim.
+                for digest, _ in removed:
+                    pdb.execute('DELETE FROM pobjects WHERE digest=?', (digest,))
+                for digest in added:
+                    body = new_bodies.get(digest)
+                    if body is not None:
+                        pdb.execute(
+                            'INSERT OR REPLACE INTO pobjects(digest, length, hash32) '
+                            'VALUES(?, ?, ?)',
+                            (digest, len(body), hashlib.sha256(body).digest()))
+                for digest, body in repairs.items():
+                    pdb.execute(
+                        'UPDATE pobjects SET length=?, hash32=? WHERE digest=?',
+                        (len(body), hashlib.sha256(body).digest(), digest))
+
+                # Fold the parity at its current width.  Widening for a new
+                # wide object happens before its fold.  Shrink to the widest
+                # surviving body only after the folds, by which point every
+                # reclaimed wide body has cancelled its high bytes.
+                target_width = pdb.execute(
+                    'SELECT MAX(length) FROM pobjects').fetchone()[0]
+                parity_row = pdb.execute('SELECT value FROM pparity WHERE id=1').fetchone()
+                parity = parity_row[0] if parity_row is not None else b''
+                for digest in added:
+                    body = new_bodies.get(digest)
+                    if body is not None:
+                        if len(body) > len(parity):
+                            parity = int.from_bytes(parity, 'little').to_bytes(
+                                len(body), 'little')
+                        parity = self._fold_parity(parity, body)
+                for _digest, old_body in removed:
+                    parity = self._fold_parity(parity, old_body)
+                # Repairs need no net parity change: the parity already holds
+                # the original contribution and the recovered body equals it.
+
+                if target_width is None:
+                    pdb.execute('DELETE FROM pparity')
+                else:
+                    value = int.from_bytes(parity, 'little')
+                    if target_width < len(parity):
+                        # The reclaimed wide bodies cancelled each other's
+                        # high bytes; keep only the low bytes still in use.
+                        value &= (1 << (8 * target_width)) - 1
+                    parity = value.to_bytes(target_width, 'little')
+                    pdb.execute('DELETE FROM pparity')
+                    pdb.execute('INSERT INTO pparity(id, value) VALUES(1, ?)', (parity,))
+
+                for digest in repairs:
+                    pdb.execute('DELETE FROM ppending WHERE digest=?', (digest,))
+                pdb.execute('COMMIT')
+            except BaseException:
+                pdb.execute('ROLLBACK')
+                raise
+            pdb.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+
+    @staticmethod
+    def _fold_parity(parity, body):
+        # XOR at the current parity width; a narrower body contributes only
+        # low bytes, exactly as it did when the parity was first constructed.
+        # An empty parity (first ever object) simply adopts the body.
+        if not parity:
+            return bytes(body)
+        value = int.from_bytes(parity, 'little') ^ int.from_bytes(body, 'little')
+        return value.to_bytes(len(parity), 'little')
+
+    def _discard_pending(self, editor):
+        if not editor.protected_repairs:
+            return
+        digests = [digest for digest, _ in editor.protected_repairs]
+        with closing(self._connect_protection_ready()) as pdb:
+            pdb.execute('BEGIN IMMEDIATE')
+            try:
+                pdb.execute('DELETE FROM ppending WHERE digest IN (%s)'
+                           % ','.join('?' for _ in digests), digests)
+                pdb.execute('COMMIT')
+            except BaseException:
+                pdb.execute('ROLLBACK')
+                raise
+
+    def _reconcile_protection(self):
+        """Recover the manifest after a crash between the two databases."""
+        path = Path(self.protection_path)
+        if not path.exists():
+            # The companion directory is missing while the main library claims
+            # protection: rebuild it from the authoritative stored bodies.
+            self._build_protection()
+            return
+        with closing(self.connect()) as db:
+            current_rows = db.execute('SELECT digest, payload FROM cobjects').fetchall()
+        current = {digest: body for digest, body in current_rows}
+        with closing(self._connect_protection_ready()) as pdb:
+            tracked = {row[0] for row in pdb.execute('SELECT digest FROM pobjects')}
+            pending = dict(pdb.execute('SELECT digest, body FROM ppending'))
+            missing = set(current) - tracked
+            extra = tracked - set(current)
+            if not missing and not extra and not pending:
+                pdb.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                return
+            # Manifest tables commit in one atomic transaction, so a digest
+            # absent from pobjects was never folded into the parity either.
+            # Folding exactly the membership diff therefore cannot double
+            # count, and records of already tracked (possibly damaged) objects
+            # stay untouched and remain repairable.
+            pdb.execute('BEGIN IMMEDIATE')
+            try:
+                row = pdb.execute('SELECT value FROM pparity WHERE id=1').fetchone()
+                parity = row[0] if row is not None else b''
+                for digest in missing:
+                    body = current[digest]
+                    pdb.execute(
+                        'INSERT OR REPLACE INTO pobjects(digest, length, hash32) '
+                        'VALUES(?, ?, ?)',
+                        (digest, len(body), hashlib.sha256(body).digest()))
+                    if len(body) > len(parity):
+                        parity = int.from_bytes(parity, 'little').to_bytes(
+                            len(body), 'little')
+                    parity = self._fold_parity(parity, body)
+                for digest in extra:
+                    pdb.execute('DELETE FROM pobjects WHERE digest=?', (digest,))
+                if missing:
+                    target_width = max(len(parity), max(
+                        (len(current[d]) for d in missing), default=0))
+                    if len(parity) > target_width:
+                        parity = (int.from_bytes(parity, 'little')
+                                  & ((1 << (8 * target_width)) - 1)
+                                  ).to_bytes(target_width, 'little')
+                    pdb.execute('DELETE FROM pparity')
+                    pdb.execute('INSERT INTO pparity(id, value) VALUES(1, ?)', (parity,))
+                # A staged repair whose companion commit landed but whose outer
+                # flow died: the main body already holds the recovered bytes.
+                for digest in pending:
+                    pdb.execute('DELETE FROM ppending WHERE digest=?', (digest,))
+                pdb.execute('COMMIT')
+            except BaseException:
+                pdb.execute('ROLLBACK')
+                raise
+            pdb.execute('PRAGMA wal_checkpoint(TRUNCATE)')
 
     # -- compaction internals ---------------------------------------------
 
@@ -538,10 +962,17 @@ class GraphStore:
 
 
 class Editor:
-    def __init__(self, db, compact=False):
+    def __init__(self, db, compact=False, store=None):
         self.db = db
         self.compact = compact
         self.t = COMPACT_TABLES if compact else BASE_TABLES
+        # When ``store`` is set this batch runs against a protected library;
+        # the editor journals what the post-commit manifest sync must mirror.
+        self.store = store
+        self.protected_added = set()
+        self.protected_removed = []
+        self.protected_repairs = []
+        self.protected_damaged = {}
 
     def add(self, payload, children=()):
         if not isinstance(payload, bytes) or len(payload) > MAX_PAYLOAD:
@@ -564,6 +995,8 @@ class Editor:
                         (digest, _encode(payload, self.compact)))
         self.db.executemany('INSERT INTO %s VALUES(?,?)' % links,
                             ((digest, key) for key in children))
+        if self.store is not None:
+            self.protected_added.add(digest)
         return digest
 
     def publish(self, name, digest):
@@ -572,7 +1005,28 @@ class Editor:
         if not self.db.execute('SELECT 1 FROM %s WHERE digest=?' % self.t['objects'],
                                (digest,)).fetchone():
             raise KeyError(digest)
+        if self.store is not None:
+            # The whole closure must authenticate before the root moves; the
+            # ambient write transaction rolls back on failure, so the target
+            # root keeps its previous value even for an indirect bad member.
+            self._verify_publish_closure(digest)
         self.db.execute('REPLACE INTO %s VALUES(?,?)' % self.t['roots'], (name, digest))
+
+    def _verify_publish_closure(self, root_digest):
+        objects = self.t['objects']
+        links = self.t['links']
+        rows = self.db.execute(_closure_sql(self.t), (root_digest,)).fetchall()
+        bodies = {member: body for member, body in rows}
+        children = {}
+        for member in bodies:
+            children[member] = tuple(row[0] for row in self.db.execute(
+                'SELECT child FROM %s WHERE parent=? ORDER BY child' % links, (member,)))
+        for member, body in bodies.items():
+            payload = _strict_decode(body)
+            if _object_digest(payload, children[member]) != member:
+                raise ValueError(
+                    'cannot publish %s: closure member %s failed verification'
+                    % (root_digest, member))
 
     def remove_root(self, name):
         if self.db.execute('DELETE FROM %s WHERE name=?' % self.t['roots'], (name,)).rowcount != 1:
@@ -581,8 +1035,24 @@ class Editor:
     def _live_digests(self):
         return {row[0] for row in self.db.execute(_live_sql(self.t))}
 
+    def _capture_removed(self, digests):
+        """Remember pre-deletion Deflate bodies for the protection parity."""
+        if self.store is None or not digests:
+            return
+        placeholders = ','.join('?' for _ in digests)
+        for digest, body in self.db.execute(
+                'SELECT digest, payload FROM %s WHERE digest IN (%s)'
+                % (self.t['objects'], placeholders), tuple(digests)):
+            self.protected_removed.append((digest, body))
+            self.protected_added.discard(digest)
+
     def sweep(self):
         objects = self.t['objects']
+        if self.store is not None:
+            live = self._live_digests()
+            doomed = [row[0] for row in self.db.execute(
+                'SELECT digest FROM %s' % objects) if row[0] not in live]
+            self._capture_removed(doomed)
         removed = self.db.execute(
             '''WITH RECURSIVE live(digest) AS (
                    SELECT digest FROM %(roots)s
@@ -639,6 +1109,7 @@ class Editor:
         # The graph is built strictly from older existing objects to newer
         # parents, so the unreachable subgraph is a DAG and order is complete.
         chosen = order[:limit]
+        self._capture_removed(chosen)
         placeholders = ','.join('?' for _ in chosen)
         removed = db.execute(
             'DELETE FROM %s WHERE digest IN (%s) RETURNING digest' % (objects, placeholders),
@@ -647,3 +1118,115 @@ class Editor:
             db.execute(
                 'DELETE FROM %s WHERE parent IN (%s)' % (links, placeholders), chosen)
         return tuple(sorted(digest for (digest,) in removed))
+
+    # -- protection --------------------------------------------------------
+
+    def repair_object(self, digest):
+        """Recover one locally damaged object inside the ambient batch.
+
+        Only a single object may be damaged, its stored Deflate body must have
+        kept its length and the equal-length replacement must span at most
+        ``MAX_REPAIR_SPAN`` contiguous bytes.  Returns ``True`` after a repair,
+        ``False`` when the object is already healthy.  Unknown digests raise
+        ``KeyError``; anything that cannot be repaired safely raises
+        ``ValueError`` and leaves the library untouched.  The repair commits or
+        rolls back with the surrounding ``batch()``.
+        """
+        if self.store is None:
+            raise RuntimeError('repair_object requires an enabled protection library')
+        if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise KeyError(digest)
+        row = self.db.execute(
+            'SELECT payload FROM cobjects WHERE digest=?', (digest,)).fetchone()
+        if row is None:
+            raise KeyError(digest)
+        damaged_body = row[0]
+
+        with closing(self.store._connect_protection_ready()) as pdb:
+            meta = pdb.execute(
+                'SELECT length, hash32 FROM pobjects WHERE digest=?',
+                (digest,)).fetchone()
+            if meta is None:
+                raise ValueError('protection material is missing for %s' % digest)
+            expected_length, expected_hash = meta
+            parity_row = pdb.execute('SELECT value FROM pparity WHERE id=1').fetchone()
+            if parity_row is None:
+                raise ValueError('protection parity is unavailable')
+            parity = parity_row[0]
+
+        healthy = (len(damaged_body) == expected_length
+                   and hashlib.sha256(damaged_body).digest() == expected_hash)
+        if healthy:
+            # The requested object is sound; the contract only allows a repair
+            # when it is the single damaged member of the whole library.
+            self._assert_library_otherwise_healthy(except_digest=digest)
+            return False
+
+        # Reconstruct the original body as parity XOR of every other body.
+        other_blobs = [body for (body,) in self.db.execute(
+            'SELECT payload FROM cobjects WHERE digest != ?', (digest,))]
+        if len(damaged_body) != expected_length:
+            raise ValueError(
+                'object %s changed length; an equal-length repair is impossible' % digest)
+        if len(parity) < expected_length:
+            raise ValueError('protection parity is too narrow to recover %s' % digest)
+        recovered = int.from_bytes(parity, 'little')
+        for body in other_blobs:
+            recovered ^= int.from_bytes(body, 'little')
+        recovered = recovered.to_bytes(len(parity), 'little')[:expected_length]
+
+        # The damage model is one contiguous equal-length replacement of at
+        # most MAX_REPAIR_SPAN bytes; check it before trusting the recovery.
+        diffs = [i for i in range(expected_length)
+                 if recovered[i] != damaged_body[i]]
+        if (not diffs or len(diffs) > MAX_REPAIR_SPAN
+                or diffs != list(range(diffs[0], diffs[-1] + 1))):
+            raise ValueError(
+                'damage to %s is outside the repairable contiguous %d-byte span'
+                % (digest, MAX_REPAIR_SPAN))
+
+        # The recovered bytes must match the recorded identity exactly.
+        if hashlib.sha256(recovered).digest() != expected_hash \
+                or len(recovered) != expected_length:
+            raise ValueError('could not reconstruct a verifiable body for %s' % digest)
+
+        # The reconstructed body must decode and reproduce the digest and the
+        # direct child references already stored for the object.
+        kids = tuple(kid[0] for kid in self.db.execute(
+            'SELECT child FROM clinks WHERE parent=? ORDER BY child', (digest,)))
+        payload = _strict_decode(recovered)
+        if _object_digest(payload, kids) != digest:
+            raise ValueError('recovered body for %s failed digest verification' % digest)
+        self._assert_library_otherwise_healthy(except_digest=digest)
+
+        self.db.execute('UPDATE cobjects SET payload=? WHERE digest=?',
+                        (recovered, digest))
+        with closing(self.store._connect_protection_ready()) as pdb:
+            pdb.execute('BEGIN IMMEDIATE')
+            try:
+                pdb.execute('INSERT OR REPLACE INTO ppending(digest, body) VALUES(?, ?)',
+                            (digest, recovered))
+                pdb.execute('COMMIT')
+            except BaseException:
+                pdb.execute('ROLLBACK')
+                raise
+        self.protected_repairs.append((digest, recovered))
+        self.protected_damaged[digest] = damaged_body
+        return True
+
+    def _assert_library_otherwise_healthy(self, except_digest):
+        rows = self.db.execute('SELECT digest, payload FROM cobjects').fetchall()
+        link_rows = self.db.execute('SELECT parent, child FROM clinks').fetchall()
+        children = {}
+        for parent, child in link_rows:
+            children.setdefault(parent, []).append(child)
+        for digest, body in rows:
+            if digest == except_digest:
+                continue
+            try:
+                payload = _strict_decode(body)
+            except ValueError as exc:
+                raise ValueError(
+                    'more than one object is damaged (%s): %s' % (digest, exc))
+            if _object_digest(payload, tuple(children.get(digest, ()))) != digest:
+                raise ValueError('more than one object is damaged (%s)' % digest)
