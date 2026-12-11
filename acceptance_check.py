@@ -5,8 +5,12 @@ Modes (child processes):
   openview  <path> <name> <out>
   readview  <path> <vid> <out>
   crashstep <path> <out>
+  legacywrite <path> <out>            # attempt a write through the old layout
+  idlehold  <path> <ready> <go> <out> # hold a connection open across a switch
 
 Default mode runs the full acceptance and prints ACCEPTANCE PASSED.
+  --compact runs the compact-storage choreography instead and prints
+  COMPACTION ACCEPTANCE PASSED.
 """
 import base64
 import json
@@ -89,6 +93,40 @@ def mode_crashstep(path, out):
         Path(out).write_text(json.dumps(list(removed)))
         sys.stdout.flush()
         os._exit(75)  # crash before the outer batch commits
+
+
+def mode_legacywrite(path, out):
+    # Simulates the pre-change client's batch entry point by writing the old
+    # row tables directly.  After a switch this must be rejected.
+    db = sqlite3.connect(path)
+    try:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute("INSERT INTO roots(name, digest) VALUES('legacy-late', ?)", ('0' * 64,))
+        db.commit()
+    except Exception as exc:  # noqa: BLE001 - the outcome is the assertion
+        Path(out).write_text(type(exc).__name__ + ':' + str(exc))
+    else:
+        Path(out).write_text('WROTE')
+    finally:
+        db.close()
+
+
+def mode_idlehold(path, ready, go, out):
+    db = sqlite3.connect(path)
+    try:
+        db.execute('SELECT COUNT(*) FROM objects').fetchone()  # idle, no lock
+        Path(ready).write_text('ready')
+        wait_file(go)
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute("REPLACE INTO roots VALUES('legacy-idle', ?)", ('0' * 64,))
+            db.commit()
+        except Exception as exc:  # noqa: BLE001
+            Path(out).write_text(type(exc).__name__ + ':' + str(exc))
+        else:
+            Path(out).write_text('WROTE')
+    finally:
+        db.close()
 
 
 def run_child(*args, timeout=60):
@@ -317,7 +355,8 @@ def main():
 
 
 if __name__ == '__main__':
-    if len(sys.argv) >= 2 and sys.argv[1] in ('suspend', 'openview', 'readview', 'crashstep'):
+    if len(sys.argv) >= 2 and sys.argv[1] in (
+            'suspend', 'openview', 'readview', 'crashstep', 'legacywrite', 'idlehold'):
         mode = sys.argv[1]
         if mode == 'suspend':
             mode_suspend(*sys.argv[2:7])
@@ -327,5 +366,12 @@ if __name__ == '__main__':
             mode_readview(*sys.argv[2:5])
         elif mode == 'crashstep':
             mode_crashstep(*sys.argv[2:4])
+        elif mode == 'legacywrite':
+            mode_legacywrite(*sys.argv[2:4])
+        elif mode == 'idlehold':
+            mode_idlehold(*sys.argv[2:6])
+    elif '--compact' in sys.argv:
+        from compaction_check import main as compaction_main
+        sys.exit(compaction_main())
     else:
         sys.exit(main())
