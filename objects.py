@@ -40,6 +40,7 @@ commit atomically with the batch.
 from contextlib import closing, contextmanager
 import hashlib
 import heapq
+import os
 import re
 import shutil
 import sqlite3
@@ -54,6 +55,23 @@ LIMIT = 4096
 MAX_OPEN_VIEWS = 4
 SWEEP_STEP_MIN = 1
 SWEEP_STEP_MAX = 32
+
+# One unreleased build claim reserves exactly one of the original 4096 object
+# slots (for the build's resulting root object) and pins its direct children
+# and their transitive dependencies against reclamation until the claim is
+# consumed, cancelled or reaped.
+MAX_RECIPE = 256
+BUILD_CLAIMS = 'build_claims'
+BUILD_CLAIM_CHILDREN = 'build_claim_children'
+
+BUILD_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS build_claims('
+    'ticket TEXT PRIMARY KEY, recipe BLOB NOT NULL, children TEXT NOT NULL, '
+    'owner_pid INTEGER NOT NULL, owner_start TEXT NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS build_claim_children('
+    'ticket TEXT NOT NULL, child TEXT NOT NULL, PRIMARY KEY(ticket, child))',
+    'CREATE INDEX IF NOT EXISTS build_claim_identity ON build_claims(recipe, children)',
+)
 
 # A feed keeps at most this many unacknowledged deliveries per subscription;
 # the publisher must wait for the deployment side to confirm the head before
@@ -211,10 +229,39 @@ def _closure_sql(tables):
       ORDER BY %(objects)s.digest''' % tables
 
 
-def _live_sql(tables):
-    return '''WITH RECURSIVE live(digest) AS (
-        SELECT digest FROM %(roots)s UNION SELECT child FROM %(links)s JOIN live ON parent=live.digest
-    ) SELECT digest FROM live''' % tables
+def _live_sql(tables, claims=False):
+    """Return SQL selecting every digest reachable from a root (plus pins)."""
+    if claims:
+        # Every unreleased build claim pins its direct children and their
+        # transitive dependencies, exactly like reachability from a root.
+        tables = dict(tables, build=BUILD_CLAIM_CHILDREN)
+        seeds = ('SELECT digest FROM %(roots)s UNION '
+                 'SELECT child FROM %(build)s' % tables)
+    else:
+        seeds = 'SELECT digest FROM %(roots)s' % tables
+    return ('''WITH RECURSIVE
+        seeds(digest) AS (%s),
+        live(digest) AS (
+            SELECT digest FROM seeds
+            UNION SELECT child FROM %%(links)s JOIN live ON parent=live.digest
+        ) SELECT digest FROM live''' % seeds) % tables
+
+
+def _reclaim_sql(tables, claims=False):
+    """Return the ``DELETE ... RETURNING`` collecting the unreachable set."""
+    if claims:
+        tables = dict(tables, build=BUILD_CLAIM_CHILDREN)
+        seeds = ('SELECT digest FROM %(roots)s UNION '
+                 'SELECT child FROM %(build)s' % tables)
+    else:
+        seeds = 'SELECT digest FROM %(roots)s' % tables
+    return ('''WITH RECURSIVE
+        seeds(digest) AS (%s),
+        live(digest) AS (
+            SELECT digest FROM seeds
+            UNION SELECT child FROM %%(links)s JOIN live ON parent=live.digest
+        ) DELETE FROM %%(objects)s WHERE digest NOT IN (SELECT digest FROM live)
+        RETURNING digest''' % seeds) % tables
 
 
 def _decode(payload, compressed):
@@ -238,6 +285,60 @@ def _object_digest(payload, children):
     return hashlib.sha256(
         struct.pack('>I', len(payload)) + payload
         + b''.join(bytes.fromhex(key) for key in children)).hexdigest()
+
+
+def _normalize_children(children):
+    """Validate and canonicalize a direct-children argument like ``add`` does."""
+    if not isinstance(children, (tuple, list)) or len(children) > 32 or any(
+            not isinstance(key, str) or not re.fullmatch('[0-9a-f]{64}', key)
+            for key in children):
+        raise ValueError('expected up to 32 child digests')
+    return sorted(set(children))
+
+
+def _proc_stat(pid):
+    """Return ``(state, starttime)`` for a Linux pid, or ``None`` if gone."""
+    try:
+        with open('/proc/%d/stat' % pid, 'rb') as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    # The comm field may contain spaces and parentheses; fields resume after
+    # the final ')'.  starttime is overall field 22, i.e. token 19 here.
+    try:
+        rest = data[data.rfind(b')') + 2:].split()
+        return rest[0].decode('ascii', 'replace'), rest[19].decode('ascii', 'replace')
+    except (IndexError, ValueError):
+        return None
+
+
+def _current_identity():
+    info = _proc_stat(os.getpid())
+    return (os.getpid(), info[1] if info is not None else '')
+
+
+def _owner_alive(pid, starttime):
+    """Whether the claiming process is still running (zombies count as gone).
+
+    A ticket is released once its owner exits, even before the parent reaps
+    the zombie; a live but paused or slow process keeps its claim.  A reused
+    pid is detected by comparing the process start time.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    info = _proc_stat(pid)
+    if info is None:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+    state, current_start = info
+    if state in ('Z', 'X', 'x'):
+        return False
+    if starttime and current_start != starttime:
+        return False
+    return True
 
 
 def _strict_decode(body):
@@ -701,6 +802,161 @@ class GraphStore:
                 fdb.execute('ROLLBACK')
                 raise
 
+    # -- build reservations ------------------------------------------------
+
+    def _ensure_build_schema(self, db):
+        for statement in BUILD_SCHEMA:
+            db.execute(statement)
+
+    def _build_schema_present(self, db):
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (BUILD_CLAIMS,)).fetchone() is not None
+
+    def _release_dead_claims(self, db):
+        """Delete claims whose owning process has exited; return their tickets."""
+        rows = db.execute(
+            'SELECT ticket, owner_pid, owner_start FROM %s ORDER BY ticket'
+            % BUILD_CLAIMS).fetchall()
+        dead = [ticket for ticket, pid, start in rows
+                if not _owner_alive(pid, start)]
+        for ticket in dead:
+            db.execute('DELETE FROM %s WHERE ticket=?' % BUILD_CLAIM_CHILDREN,
+                       (ticket,))
+            db.execute('DELETE FROM %s WHERE ticket=?' % BUILD_CLAIMS, (ticket,))
+        return tuple(dead)
+
+    def _build_identity(self, recipe, children):
+        return (bytes(recipe), '\x00'.join(children))
+
+    def _stored_identity(self, row):
+        return (bytes(row[1]), row[2])
+
+    def _live_object_count(self, db):
+        tables, _compressed = _tables(self._read_state(db))
+        return db.execute('SELECT COUNT(*) FROM %s' % tables['objects']).fetchone()[0]
+
+    @staticmethod
+    def _require_reclaimed(db):
+        state = GraphStore._read_state(db)
+        if state != 'reclaimed':
+            raise RuntimeError(
+                'build reservations require a reclaimed compact library')
+
+    def claim_build(self, recipe, children=()):
+        """Reserve compile rights for one build identity on this compact library.
+
+        ``recipe`` is 1..256 bytes of ``bytes``; the identity is the recipe
+        together with the canonicalized direct-children set (same child rules
+        as :meth:`Editor.add`).  The library must be a reclaimed compact one;
+        any other layout state raises ``RuntimeError``.  A claim takes one of
+        the original 4096 object slots for the build's future root and pins
+        the claimed children and their transitive dependencies against
+        ``sweep``/``sweep_step``.
+
+        Returns a fresh, never-reused ticket string when the identity is free
+        and at least one slot is available.  Returns ``None`` when this exact
+        identity already has an unreleased claim (even if no slot remains).
+        Raises ``ValueError`` for an invalid recipe or a missing dependency on
+        the first claim, and ``OverflowError`` when no slot is available.
+        A claim left behind by an exited process is released before deciding.
+        """
+        if not isinstance(recipe, bytes) or not 1 <= len(recipe) <= MAX_RECIPE:
+            raise ValueError('recipe must be 1..%d bytes' % MAX_RECIPE)
+        kids = _normalize_children(children)
+        identity = self._build_identity(recipe, kids)
+        pid, start = _current_identity()
+
+        with closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                self._require_reclaimed(db)
+                self._ensure_build_schema(db)
+                self._release_dead_claims(db)
+                tables, _compressed = _tables(self._read_state(db))
+                for row in db.execute(
+                        'SELECT ticket, recipe, children FROM %s' % BUILD_CLAIMS):
+                    if self._stored_identity(row) == identity:
+                        db.execute('COMMIT')
+                        return None
+                # First claim of this identity: every direct child must already
+                # be a stored main-graph object.
+                for key in kids:
+                    if db.execute('SELECT 1 FROM %s WHERE digest=?'
+                                  % tables['objects'], (key,)).fetchone() is None:
+                        raise KeyError(key)
+                # One unreleased claim already reserves one slot each; a new
+                # claim needs one more beyond the stored objects.
+                reserved = db.execute(
+                    'SELECT COUNT(*) FROM %s' % BUILD_CLAIMS).fetchone()[0]
+                if self._live_object_count(db) + reserved >= LIMIT:
+                    raise OverflowError(
+                        'no object slot available to claim a build reservation')
+                ticket = uuid.uuid4().hex
+                db.execute(
+                    'INSERT INTO %s(ticket, recipe, children, owner_pid, owner_start) '
+                    'VALUES(?, ?, ?, ?, ?)' % BUILD_CLAIMS,
+                    (ticket, recipe, '\x00'.join(kids), pid, start))
+                db.executemany(
+                    'INSERT INTO %s(ticket, child) VALUES(?, ?)' % BUILD_CLAIM_CHILDREN,
+                    ((ticket, key) for key in kids))
+                db.execute('COMMIT')
+                return ticket
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
+
+    def cancel_build(self, ticket):
+        """Release the caller's own build claim.
+
+        Returns ``True`` the first time the claiming process cancels its own
+        claim, and ``False`` for a repeated, unknown or foreign ticket.
+        """
+        if not isinstance(ticket, str):
+            return False
+        pid, start = _current_identity()
+        with closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                if not self._build_schema_present(db):
+                    db.execute('COMMIT')
+                    return False
+                row = db.execute(
+                    'SELECT owner_pid, owner_start FROM %s WHERE ticket=?'
+                    % BUILD_CLAIMS, (ticket,)).fetchone()
+                if row is None or row[0] != pid or row[1] != start:
+                    db.execute('COMMIT')
+                    return False
+                db.execute('DELETE FROM %s WHERE ticket=?' % BUILD_CLAIM_CHILDREN,
+                           (ticket,))
+                db.execute('DELETE FROM %s WHERE ticket=?' % BUILD_CLAIMS, (ticket,))
+                db.execute('COMMIT')
+                return True
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
+
+    def reap_builds(self):
+        """Release claims whose owning process has exited.
+
+        Returns the affected tickets in lexical order.  A live (even paused or
+        slow) owner keeps its claim; a zombie or otherwise exited process does
+        not.  Repeated calls are harmless and never touch a newer claim of the
+        same recipe.
+        """
+        with closing(self.connect()) as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                if not self._build_schema_present(db):
+                    db.execute('COMMIT')
+                    return ()
+                reaped = self._release_dead_claims(db)
+                db.execute('COMMIT')
+                return reaped
+            except BaseException:
+                db.execute('ROLLBACK')
+                raise
+
     # -- writes ------------------------------------------------------------
 
     @contextmanager
@@ -723,7 +979,9 @@ class GraphStore:
                 raise
             compact = state in _COMPACT_STATES
             protected = self._read_protected(db)
-            editor = Editor(db, compact, store=self if protected else None)
+            claims = compact and self._build_schema_present(db)
+            editor = Editor(db, compact, store=self if protected else None,
+                            claims=claims)
             # Capture the subscribed root's digest as of batch entry so the
             # commit-time decision can tell a real repoint from a no-op
             # (delete+recreate, ping-pong or another root's batch).
@@ -1250,13 +1508,17 @@ class GraphStore:
 
 
 class Editor:
-    def __init__(self, db, compact=False, store=None):
+    def __init__(self, db, compact=False, store=None, claims=False):
         self.db = db
         self.compact = compact
         self.t = COMPACT_TABLES if compact else BASE_TABLES
         # When ``store`` is set this batch runs against a protected library;
         # the editor journals what the post-commit manifest sync must mirror.
         self.store = store
+        # When ``claims`` is set the library may hold unreleased build
+        # reservations; ``sweep``/``sweep_step`` must honor their pins and
+        # ``add`` must respect the surviving reserved slots.
+        self.claims = claims
         self.protected_added = set()
         self.protected_removed = []
         self.protected_repairs = []
@@ -1265,16 +1527,13 @@ class Editor:
     def add(self, payload, children=()):
         if not isinstance(payload, bytes) or len(payload) > MAX_PAYLOAD:
             raise ValueError('expected at most 64 KiB of bytes')
-        if not isinstance(children, (tuple, list)) or len(children) > 32 or any(
-                not isinstance(key, str) or not re.fullmatch('[0-9a-f]{64}', key) for key in children):
-            raise ValueError('expected up to 32 child digests')
-        children = sorted(set(children))
+        children = _normalize_children(children)
         digest = hashlib.sha256(struct.pack('>I', len(payload)) + payload + b''.join(bytes.fromhex(key) for key in children)).hexdigest()
         objects = self.t['objects']
         links = self.t['links']
         if self.db.execute('SELECT 1 FROM %s WHERE digest=?' % objects, (digest,)).fetchone():
             return digest
-        if self.db.execute('SELECT COUNT(*) FROM %s' % objects).fetchone()[0] >= LIMIT:
+        if self.db.execute('SELECT COUNT(*) FROM %s' % objects).fetchone()[0] + self._reserved_slots() >= LIMIT:
             raise ValueError('object budget exhausted')
         if any(not self.db.execute('SELECT 1 FROM %s WHERE digest=?' % objects, (key,)).fetchone()
                for key in children):
@@ -1285,6 +1544,50 @@ class Editor:
                             ((digest, key) for key in children))
         if self.store is not None:
             self.protected_added.add(digest)
+        return digest
+
+    def _reserved_slots(self):
+        """Object slots held for unreleased build claims in this transaction."""
+        if not self.claims:
+            return 0
+        return self.db.execute(
+            'SELECT COUNT(*) FROM %s' % BUILD_CLAIMS).fetchone()[0]
+
+    def finish_build(self, ticket, name, payload):
+        """Commit one claimed build inside the ambient ``batch()`` transaction.
+
+        The payload is stored with the claimed direct children using
+        :meth:`add`'s object identity, then the resulting digest is published
+        under ``name`` with :meth:`publish`'s rules.  Only a successful outer
+        commit consumes the ticket and releases the reservation; a rollback
+        (including one caused by feed admission) leaves both the old root and
+        the claim intact so the same process can retry.  A ticket belonging to
+        another process, or an already consumed/cancelled/unreleased-elsewhere
+        ticket, raises ``KeyError``.
+        """
+        if not self.compact or GraphStore._read_state(self.db) != 'reclaimed':
+            raise RuntimeError(
+                'build reservations require a reclaimed compact library')
+        if not self.claims or not isinstance(ticket, str):
+            raise KeyError(ticket)
+        row = self.db.execute(
+            'SELECT children, owner_pid, owner_start FROM %s WHERE ticket=?'
+            % BUILD_CLAIMS, (ticket,)).fetchone()
+        if row is None:
+            raise KeyError(ticket)
+        pid, start = _current_identity()
+        if (row[1], row[2]) != (pid, start):
+            raise KeyError(ticket)
+        children = tuple(row[0].split('\x00')) if row[0] else ()
+        # Consume the reservation *inside* this transaction: an outer rollback
+        # restores the claim row and its pins, while a commit drops them.  The
+        # reservation also stops counting as a reserved slot for the root add
+        # below, which is exactly the slot this claim was holding.
+        self.db.execute('DELETE FROM %s WHERE ticket=?' % BUILD_CLAIM_CHILDREN,
+                        (ticket,))
+        self.db.execute('DELETE FROM %s WHERE ticket=?' % BUILD_CLAIMS, (ticket,))
+        digest = self.add(payload, children)
+        self.publish(name, digest)
         return digest
 
     def publish(self, name, digest):
@@ -1321,7 +1624,8 @@ class Editor:
             raise KeyError(name)
 
     def _live_digests(self):
-        return {row[0] for row in self.db.execute(_live_sql(self.t))}
+        return {row[0] for row in self.db.execute(
+            _live_sql(self.t, claims=self.claims))}
 
     def _capture_removed(self, digests):
         """Remember pre-deletion Deflate bodies for the protection parity."""
@@ -1342,11 +1646,7 @@ class Editor:
                 'SELECT digest FROM %s' % objects) if row[0] not in live]
             self._capture_removed(doomed)
         removed = self.db.execute(
-            '''WITH RECURSIVE live(digest) AS (
-                   SELECT digest FROM %(roots)s
-                   UNION SELECT child FROM %(links)s JOIN live ON parent=live.digest
-               ) DELETE FROM %(objects)s WHERE digest NOT IN (SELECT digest FROM live)
-               RETURNING digest''' % self.t).fetchall()
+            _reclaim_sql(self.t, claims=self.claims)).fetchall()
         if self.compact:
             self.db.execute(
                 'DELETE FROM %(links)s WHERE parent NOT IN (SELECT digest FROM %(objects)s) '

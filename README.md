@@ -144,6 +144,57 @@ acknowledged delivery stream for one root:
   referenced as new dependencies.  The feed uses no fixed-view slot and
   `walk(name)` always reads the current root.
 
+## Cross-process build reservations
+
+Two builders that need the same missing artifact would otherwise compile it
+independently and discover the duplicate only when `Editor.add()` returns an
+existing digest.  Worse, a dependency they both rely on may be reclaimed while
+they compile, and a finished build may find no object slot left to land in.
+A reclaimed compact library therefore lets local build processes of the same
+user reserve compile rights before they start.
+
+- `GraphStore.claim_build(recipe, children=())` takes a build identity formed
+  by `recipe` (1..256 `bytes`) and the canonicalized set of direct child
+  digests (the same validation and deduplication `Editor.add()` applies).  On
+  a non-reclaimed layout it raises `RuntimeError`; an invalid recipe raises
+  `ValueError`; a first claim whose direct children are not all stored raises
+  `KeyError`.
+- Each unreleased claim reserves exactly one of the original 4096 object
+  slots (for the build's future root) and pins its direct children and their
+  transitive dependencies against both `sweep()` and `sweep_step()`.
+- When the same identity already has an unreleased claim, `claim_build`
+  returns `None` even if no slot remains, letting a bumped builder wait for
+  the holder instead of recompiling.  Otherwise, with a free slot, it returns
+  a fresh, never-reused ticket string; with no free slot it raises
+  `OverflowError`.  Compiling happens after the claim returns.
+- Ordinary `add()` still returns the digest of an already-stored object.  A
+  genuinely new object is admitted only if a slot remains beyond the
+  unreleased reservations; otherwise the original `ValueError` budget rule
+  applies.  A claim released by a process that exits frees its slot.
+- Claims never block unrelated work: while a claiming process sits between
+  claim and commit (or is merely slow), a duplicate claim, an ordinary write
+  batch and a reclamation all complete within five seconds without waiting
+  for that process.  Unrooted, unpinned objects are still reclaimed normally.
+
+`Editor.finish_build(ticket, name, payload)` runs inside the ordinary
+`GraphStore.batch()`.  It stores `payload` with the claimed children using
+`Editor.add()`'s object identity, publishes the resulting digest under `name`
+with `Editor.publish()`'s rules, and returns the digest.  The ticket is
+consumed and the reservation released only when the outer batch commits: a
+rollback (including a feed-queue `OverflowError` or a protection verification
+failure) keeps the previous root and the claim so the same process can retry.
+A ticket owned by another process, or one already consumed/cancelled, raises
+`KeyError`.  Called on any other layout state, `finish_build` raises
+`RuntimeError`.
+
+`GraphStore.cancel_build(ticket)` lets the claiming process abandon its own
+claim: the first successful cancel returns `True`, while a repeated, unknown
+or foreign ticket returns `False`.  `GraphStore.reap_builds()` releases the
+claims whose owning process has exited (including a zombie not yet reaped by
+its parent) and returns those tickets in lexical order; a live but paused or
+slow owner keeps its claim.  Repeating a reap, or replaying an old ticket,
+never affects a newer claim of the same recipe.
+
 ```sh
 python3 -B -m unittest -v
 python3 -B demo.py
@@ -151,4 +202,5 @@ python3 -B acceptance_check.py            # end-to-end choreography from the tas
 python3 -B acceptance_check.py --compact  # compact-storage choreography with the real legacy client
 python3 -B protection_check.py          # protection, damage, reject and repair choreography
 python3 -B feed_check.py                 # ordered feed delivery, overflow, cross-process ack and crash replay
+python3 -B reservation_check.py          # cross-process build reservations and reaping
 ```
