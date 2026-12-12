@@ -144,6 +144,17 @@ acknowledged delivery stream for one root:
   referenced as new dependencies.  The feed uses no fixed-view slot and
   `walk(name)` always reads the current root.
 
+## Durable draft builds
+
+After `reclaim_compaction()`, a builder can continue from one committed build in a durable draft and save objects across calls, processes and exits:
+
+- `GraphStore.fork_draft(name)` freezes the complete committed closure of root `name` in the companion `<path>.drafts` database and returns a unique, never-reused `draft_id`. A missing root raises `KeyError`; a library that already has one unfinished draft raises `ValueError`. A writer paused in an uncommitted repoint/reclamation cannot alter the snapshot because the fork reads only committed main-graph state.
+- `GraphStore.add_draft(draft_id, payload, children=())` uses the same payload validation, canonical child set and content digest as `Editor.add()`. It may reference only the frozen closure and objects already saved in the draft; an unknown dependency raises `KeyError`. Re-adding the same digest is deduplicated. Frozen plus added objects are capped at 4,096 distinct objects; exceeding the cap raises `ValueError`. Each successful add is committed immediately and the draft is usable from another process after the creator exits.
+- `GraphStore.walk_draft(draft_id, digest)` returns the selected digest's complete draft closure in the same `{digest: payload}` format as `walk()`. An unknown or ended draft raises `KeyError(draft_id)`; an unknown closure digest raises `KeyError(digest)`.
+- `GraphStore.drop_draft(draft_id)` ends and removes a draft. The first successful drop returns `True`; a repeated, unknown or already ended id returns `False`.
+- Draft storage is separate from the main graph's 4,096 object slots and does not use one of the four fixed-view slots. Drafts do not pin main-graph objects: `sweep()` and `sweep_step()` may delete main objects also used by a draft and free their slots, while the materialized draft closure remains readable. Ordinary `Editor.add()` still cannot reference digests reclaimed from the main graph or objects that exist only in a draft.
+- `Editor.publish_draft(draft_id, digest, name)` runs inside an ordinary `batch()`. It copies only the selected closure's missing objects back into the main graph using `Editor.add()` identity and dependency ordering, reuses objects still present, and calls ordinary `publish(name, digest)` (including protected-closure verification and root-name validation). Capacity is checked from the current main object count plus unreleased build reservations; insufficient capacity raises `OverflowError` without changing the batch, and the same draft can be retried after space is freed. The draft is completed in the same ambient transaction via the ATTACHed draft database, so it ends only when the outer batch commits. A rollback, feed admission failure or process exit before commit leaves the old root, main graph, feed and draft unchanged. The normal feed hook still creates at most one delivery for the published root at commit.
+
 ## Cross-process build reservations
 
 Two builders that need the same missing artifact would otherwise compile it
@@ -197,10 +208,12 @@ never affects a newer claim of the same recipe.
 
 ```sh
 python3 -B -m unittest -v
+python3 -B test_draft.py                 # durable draft lifecycle, capacity and rollback tests
 python3 -B demo.py
 python3 -B acceptance_check.py            # end-to-end choreography from the task spec
 python3 -B acceptance_check.py --compact  # compact-storage choreography with the real legacy client
 python3 -B protection_check.py          # protection, damage, reject and repair choreography
 python3 -B feed_check.py                 # ordered feed delivery, overflow, cross-process ack and crash replay
 python3 -B reservation_check.py          # cross-process build reservations and reaping
+python3 -B draft_check.py                # durable draft fork/add, WAL truncate, capacity, crash and retry
 ```

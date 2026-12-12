@@ -79,6 +79,30 @@ BUILD_SCHEMA = (
 FEED_MAX_UNACKED = 2
 FEED_DB_SUFFIX = '.feed'
 
+# A draft is a durable, process-independent working closure stored in a
+# companion database.  Its objects do not consume any of the main graph's
+# original 4,096 slots or any fixed-view slot.  A draft contains at most the
+# frozen committed closure plus the objects added while working on it.
+DRAFT_MAX_OBJECTS = LIMIT
+DRAFT_DB_SUFFIX = '.drafts'
+
+DRAFT_SCHEMA = (
+    'CREATE TABLE IF NOT EXISTS drafts('
+    'id TEXT PRIMARY KEY, root_name TEXT NOT NULL, root_digest TEXT NOT NULL, '
+    'seq INTEGER NOT NULL UNIQUE, created_at REAL NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS draft_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS draft_objects('
+    'draft_id TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE, '
+    'digest TEXT NOT NULL, payload BLOB NOT NULL, kind TEXT NOT NULL, '
+    'PRIMARY KEY(draft_id, digest))',
+    'CREATE TABLE IF NOT EXISTS draft_links('
+    'draft_id TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE, '
+    'parent TEXT NOT NULL, child TEXT NOT NULL, '
+    'PRIMARY KEY(draft_id, parent, child))',
+    'CREATE INDEX IF NOT EXISTS draft_object_digest '
+    'ON draft_objects(draft_id, digest)',
+)
+
 MAX_PAYLOAD = 65536
 COMPRESS_LEVEL = 6
 
@@ -385,6 +409,10 @@ class GraphStore:
         # same lock-isolation reason: consumer peeks/acks must not wait on the
         # publisher's open main-graph write transaction.
         self.feed_path = str(path) + FEED_DB_SUFFIX
+        # Durable draft working sets use their own companion database.  This
+        # keeps fork/add progress independent of the main graph's write lock
+        # while another process is paused inside an uncommitted root switch.
+        self.drafts_path = str(path) + DRAFT_DB_SUFFIX
         with closing(self.connect()) as db:
             if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
                 raise RuntimeError('requires SQLite WAL mode')
@@ -431,6 +459,15 @@ class GraphStore:
 
     def connect_feed(self):
         db = sqlite3.connect(self.feed_path, timeout=60, isolation_level=None)
+        db.execute('PRAGMA foreign_keys=ON')
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('PRAGMA busy_timeout=60000')
+        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            raise RuntimeError('requires SQLite WAL mode')
+        return db
+
+    def connect_drafts(self):
+        db = sqlite3.connect(self.drafts_path, timeout=60, isolation_level=None)
         db.execute('PRAGMA foreign_keys=ON')
         db.execute('PRAGMA synchronous=FULL')
         db.execute('PRAGMA busy_timeout=60000')
@@ -802,6 +839,201 @@ class GraphStore:
                 fdb.execute('ROLLBACK')
                 raise
 
+    # -- durable drafts ----------------------------------------------------
+
+    def _require_draft_layout(self):
+        with closing(self.connect()) as db:
+            state = self._read_state(db)
+        if state != 'reclaimed':
+            raise RuntimeError(
+                'draft workflows require a library after reclaim_compaction()')
+
+    @staticmethod
+    def _draft_schema_present(db):
+        return db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='drafts'"
+        ).fetchone() is not None
+
+    @staticmethod
+    def _draft_closure_sql(prefix=''):
+        """Return the recursive closure query for a draft database.
+
+        ``prefix`` is empty when the connection is itself the draft database,
+        or ``'draft_store.'`` when the draft database is ATTACHed to an
+        ambient main-graph transaction.
+        """
+        return (
+            'WITH RECURSIVE reachable(digest) AS (\n'
+            '    SELECT ?\n'
+            '    UNION\n'
+            '    SELECT l.child FROM {prefix}draft_links l\n'
+            '    JOIN reachable r ON l.parent = r.digest\n'
+            '    WHERE l.draft_id = ?\n'
+            ')\n'
+            'SELECT o.digest, o.payload FROM {prefix}draft_objects o\n'
+            'JOIN reachable r ON o.digest = r.digest\n'
+            'WHERE o.draft_id = ?\n'
+            'ORDER BY o.digest'
+        ).format(prefix=prefix)
+
+    def fork_draft(self, name):
+        """Freeze the committed closure of root ``name`` into a new draft.
+
+        The snapshot is stored in the durable companion ``<path>.drafts``
+        database and is independent of the main graph's 4,096 object slots,
+        the four fixed-view slots and later main-graph reclamation.  The
+        returned id is unique and never reused.  At most one unfinished draft
+        may exist for a library.
+
+        A read transaction sees only committed main-graph state, so a writer
+        paused inside an uncommitted repoint/reclamation cannot change the
+        frozen closure.
+        """
+        self._require_draft_layout()
+        with closing(self.connect()) as mdb:
+            mdb.execute('BEGIN')
+            try:
+                root_digest, snapshot = self._read_closure(mdb, name)
+                placeholders = ','.join('?' for _ in snapshot)
+                link_rows = mdb.execute(
+                    'SELECT parent, child FROM %s WHERE parent IN (%s)'
+                    % (COMPACT_TABLES['links'], placeholders),
+                    tuple(snapshot)).fetchall()
+            finally:
+                mdb.execute('ROLLBACK')
+
+        with closing(self.connect_drafts()) as ddb:
+            for statement in DRAFT_SCHEMA:
+                ddb.execute(statement)
+            ddb.execute('BEGIN IMMEDIATE')
+            try:
+                if ddb.execute('SELECT COUNT(*) FROM drafts').fetchone()[0]:
+                    raise ValueError('this library already has an unfinished draft')
+                ddb.execute(
+                    "INSERT OR IGNORE INTO draft_meta(key, value) VALUES('seq', 0)")
+                seq = ddb.execute(
+                    "SELECT value FROM draft_meta WHERE key='seq'").fetchone()[0] + 1
+                ddb.execute(
+                    "UPDATE draft_meta SET value=? WHERE key='seq'", (seq,))
+                draft_id = 'draft_%012d_%s' % (seq, uuid.uuid4().hex)
+                ddb.execute(
+                    'INSERT INTO drafts(id, root_name, root_digest, seq, created_at) '
+                    'VALUES(?, ?, ?, ?, ?)',
+                    (draft_id, name, root_digest, seq, time.time()))
+                ddb.executemany(
+                    'INSERT INTO draft_objects(draft_id, digest, payload, kind) '
+                    'VALUES(?, ?, ?, ?)',
+                    [(draft_id, digest, payload, 'frozen')
+                     for digest, payload in sorted(snapshot.items())])
+                ddb.executemany(
+                    'INSERT INTO draft_links(draft_id, parent, child) '
+                    'VALUES(?, ?, ?)',
+                    [(draft_id, parent, child) for parent, child in link_rows])
+                ddb.execute('COMMIT')
+            except BaseException:
+                ddb.execute('ROLLBACK')
+                raise
+        return draft_id
+
+    def add_draft(self, draft_id, payload, children=()):
+        """Add one content-addressed object to a draft using ``Editor.add`` rules.
+
+        The object may reference only the draft's frozen closure and objects
+        already saved in this draft.  Adding the same digest again is a
+        deduplicated no-op and returns that digest.  Frozen plus saved objects
+        may not exceed :data:`LIMIT` distinct objects.  Every successful add is
+        committed immediately and remains usable from another process.
+        """
+        self._require_draft_layout()
+        if not isinstance(payload, bytes) or len(payload) > MAX_PAYLOAD:
+            raise ValueError('expected at most 64 KiB of bytes')
+        kids = _normalize_children(children)
+        digest = _object_digest(payload, kids)
+
+        with closing(self.connect_drafts()) as ddb:
+            if not self._draft_schema_present(ddb):
+                raise KeyError(draft_id)
+            ddb.execute('BEGIN IMMEDIATE')
+            try:
+                if ddb.execute('SELECT 1 FROM drafts WHERE id=?',
+                                (draft_id,)).fetchone() is None:
+                    raise KeyError(draft_id)
+                if ddb.execute(
+                        'SELECT 1 FROM draft_objects WHERE draft_id=? AND digest=?',
+                        (draft_id, digest)).fetchone() is not None:
+                    ddb.execute('COMMIT')
+                    return digest
+
+                count = ddb.execute(
+                    'SELECT COUNT(*) FROM draft_objects WHERE draft_id=?',
+                    (draft_id,)).fetchone()[0]
+                if count >= DRAFT_MAX_OBJECTS:
+                    raise ValueError(
+                        'draft contains at most %d distinct objects'
+                        % DRAFT_MAX_OBJECTS)
+                for key in kids:
+                    if ddb.execute(
+                            'SELECT 1 FROM draft_objects WHERE draft_id=? AND digest=?',
+                            (draft_id, key)).fetchone() is None:
+                        raise KeyError(key)
+
+                ddb.execute(
+                    'INSERT INTO draft_objects(draft_id, digest, payload, kind) '
+                    'VALUES(?, ?, ?, ?)',
+                    (draft_id, digest, payload, 'added'))
+                ddb.executemany(
+                    'INSERT INTO draft_links(draft_id, parent, child) VALUES(?, ?, ?)',
+                    ((draft_id, digest, key) for key in kids))
+                ddb.execute('COMMIT')
+                return digest
+            except BaseException:
+                ddb.execute('ROLLBACK')
+                raise
+
+    def walk_draft(self, draft_id, digest):
+        """Return ``digest``'s complete draft closure as ``{digest: payload}``."""
+        self._require_draft_layout()
+        with closing(self.connect_drafts()) as ddb:
+            if not self._draft_schema_present(ddb):
+                raise KeyError(draft_id)
+            if ddb.execute('SELECT 1 FROM drafts WHERE id=?',
+                           (draft_id,)).fetchone() is None:
+                raise KeyError(draft_id)
+            if ddb.execute(
+                    'SELECT 1 FROM draft_objects WHERE draft_id=? AND digest=?',
+                    (draft_id, digest)).fetchone() is None:
+                raise KeyError(digest)
+            rows = ddb.execute(
+                self._draft_closure_sql(), (digest, draft_id, draft_id)).fetchall()
+            return {member: payload for member, payload in rows}
+
+    def drop_draft(self, draft_id):
+        """End and remove an unfinished draft.
+
+        The first successful drop returns ``True``.  An unknown, already ended
+        or repeated id returns ``False``.
+        """
+        self._require_draft_layout()
+        if not isinstance(draft_id, str):
+            return False
+        with closing(self.connect_drafts()) as ddb:
+            if not self._draft_schema_present(ddb):
+                return False
+            ddb.execute('BEGIN IMMEDIATE')
+            try:
+                if ddb.execute('SELECT 1 FROM drafts WHERE id=?',
+                               (draft_id,)).fetchone() is None:
+                    ddb.execute('COMMIT')
+                    return False
+                ddb.execute('DELETE FROM draft_links WHERE draft_id=?', (draft_id,))
+                ddb.execute('DELETE FROM draft_objects WHERE draft_id=?', (draft_id,))
+                ddb.execute('DELETE FROM drafts WHERE id=?', (draft_id,))
+                ddb.execute('COMMIT')
+                return True
+            except BaseException:
+                ddb.execute('ROLLBACK')
+                raise
+
     # -- build reservations ------------------------------------------------
 
     def _ensure_build_schema(self, db):
@@ -981,7 +1213,7 @@ class GraphStore:
             protected = self._read_protected(db)
             claims = compact and self._build_schema_present(db)
             editor = Editor(db, compact, store=self if protected else None,
-                            claims=claims)
+                            claims=claims, drafts_path=self.drafts_path)
             # Capture the subscribed root's digest as of batch entry so the
             # commit-time decision can tell a real repoint from a no-op
             # (delete+recreate, ping-pong or another root's batch).
@@ -1508,13 +1740,16 @@ class GraphStore:
 
 
 class Editor:
-    def __init__(self, db, compact=False, store=None, claims=False):
+    def __init__(self, db, compact=False, store=None, claims=False, drafts_path=None):
         self.db = db
         self.compact = compact
         self.t = COMPACT_TABLES if compact else BASE_TABLES
         # When ``store`` is set this batch runs against a protected library;
         # the editor journals what the post-commit manifest sync must mirror.
         self.store = store
+        # Companion database containing durable drafts; publish_draft ATTACHes
+        # it to this batch connection so draft completion commits atomically.
+        self.drafts_path = drafts_path
         # When ``claims`` is set the library may hold unreleased build
         # reservations; ``sweep``/``sweep_step`` must honor their pins and
         # ``add`` must respect the surviving reserved slots.
@@ -1602,6 +1837,125 @@ class Editor:
             # root keeps its previous value even for an indirect bad member.
             self._verify_publish_closure(digest)
         self.db.execute('REPLACE INTO %s VALUES(?,?)' % self.t['roots'], (name, digest))
+
+    def publish_draft(self, draft_id, digest, name):
+        """Install a draft's selected closure and publish it in this batch.
+
+        Missing closure objects are copied from the durable draft store into
+        the main compact graph using the ordinary :meth:`add` identity and
+        budget rules.  Objects still present in the main graph are reused; no
+        other object is reclaimed.  Capacity is checked against the current
+        main object count plus unreleased build reservations.
+
+        The draft row is deleted through an ATTACHed draft database inside
+        the same ambient transaction.  Thus an outer commit publishes the
+        build and ends the draft atomically; an exception or process exit
+        before the outer commit rolls the main graph and draft completion
+        back, leaving the draft fully usable for another retry.
+        """
+        if not self.compact or GraphStore._read_state(self.db) != 'reclaimed':
+            raise RuntimeError(
+                'draft publication requires a library after reclaim_compaction()')
+        if not isinstance(name, str) or not 1 <= len(name) <= 64:
+            raise ValueError('invalid build root name')
+        if not isinstance(draft_id, str):
+            raise KeyError(draft_id)
+        if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise KeyError(digest)
+        if not self.drafts_path or not Path(self.drafts_path).exists():
+            raise KeyError(draft_id)
+
+        attached = any(row[1] == 'draft_store'
+                       for row in self.db.execute('PRAGMA database_list'))
+        if not attached:
+            self.db.execute('ATTACH DATABASE ? AS draft_store', (self.drafts_path,))
+
+        draft_row = self.db.execute(
+            'SELECT 1 FROM draft_store.drafts WHERE id=?', (draft_id,)).fetchone()
+        if draft_row is None:
+            raise KeyError(draft_id)
+        if self.db.execute(
+                'SELECT 1 FROM draft_store.draft_objects '
+                'WHERE draft_id=? AND digest=?', (draft_id, digest)).fetchone() is None:
+            raise KeyError(digest)
+
+        closure_rows = self.db.execute(
+            GraphStore._draft_closure_sql('draft_store.'),
+            (digest, draft_id, draft_id)).fetchall()
+        closure = {member: payload for member, payload in closure_rows}
+
+        children_map = {member: set() for member in closure}
+        for parent, child in self.db.execute(
+                'SELECT parent, child FROM draft_store.draft_links WHERE draft_id=?',
+                (draft_id,)):
+            if parent in closure and child in closure:
+                children_map.setdefault(parent, set()).add(child)
+
+        objects_table = self.t['objects']
+        missing = {
+            member for member in closure
+            if self.db.execute(
+                'SELECT 1 FROM %s WHERE digest=?' % objects_table,
+                (member,)).fetchone() is None
+        }
+        current_count = self.db.execute(
+            'SELECT COUNT(*) FROM %s' % objects_table).fetchone()[0]
+        reserved_slots = self._reserved_slots()
+        available_slots = LIMIT - current_count - reserved_slots
+        if len(missing) > available_slots:
+            raise OverflowError(
+                'draft publication of %s needs %d new object slot(s); '
+                '%d main objects and %d reserved slot(s) leave %d available'
+                % (digest[:12], len(missing), current_count, reserved_slots,
+                   max(available_slots, 0)))
+
+        # Insert dependencies before their parents.  The draft DAG is acyclic;
+        # Kahn ordering also keeps the traversal safe for a 4,096-object chain.
+        missing_set = set(missing)
+        dependents = {member: [] for member in missing_set}
+        remaining_dependencies = {}
+        for member in missing_set:
+            deps = [child for child in children_map.get(member, ())
+                    if child in missing_set]
+            remaining_dependencies[member] = len(deps)
+            for child in deps:
+                dependents[child].append(member)
+        ready = [member for member, count in remaining_dependencies.items()
+                 if count == 0]
+        heapq.heapify(ready)
+        insert_order = []
+        while ready:
+            member = heapq.heappop(ready)
+            insert_order.append(member)
+            for parent in dependents[member]:
+                remaining_dependencies[parent] -= 1
+                if remaining_dependencies[parent] == 0:
+                    heapq.heappush(ready, parent)
+        if len(insert_order) != len(missing_set):
+            raise RuntimeError('draft dependency graph contains a cycle')
+
+        for member in insert_order:
+            kids = tuple(sorted(children_map.get(member, ())))
+            produced = self.add(closure[member], kids)
+            if produced != member:
+                raise RuntimeError(
+                    'draft object digest mismatch for %s' % member)
+
+        # Ordinary publish validation, including protected-closure verification
+        # and the root-name/digest identity rules.  The enclosing batch's feed
+        # hook then applies the durable subscription/delivery rules at commit.
+        self.publish(name, digest)
+
+        # Complete the draft as part of the same outer transaction.  If the
+        # caller's batch rolls back or the process dies before COMMIT, these
+        # deletions are rolled back together with the installed main objects.
+        self.db.execute(
+            'DELETE FROM draft_store.draft_links WHERE draft_id=?', (draft_id,))
+        self.db.execute(
+            'DELETE FROM draft_store.draft_objects WHERE draft_id=?', (draft_id,))
+        self.db.execute(
+            'DELETE FROM draft_store.drafts WHERE id=?', (draft_id,))
+        return digest
 
     def _verify_publish_closure(self, root_digest):
         objects = self.t['objects']
